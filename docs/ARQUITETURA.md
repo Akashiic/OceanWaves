@@ -93,7 +93,7 @@ O pack tem jogadores sem OpenGL 3.3 (modo de compatibilidade sem Angelica) e no 
 o GL (contexto core, `GLStateManager`): um programa GLSL próprio no meio do mundo brigaria com o Iris quando há
 shaderpack e não existe quando não há Angelica. O `Tessellator` é o caminho que o Angelica garante (o Kunftig
 desenha tudo por ele ou por VBO simples) e que todo shaderpack recebe com normal e textura. O custo de CPU é pago
-com as tabelas de fasores, o LOD espectral e (próxima fase) threads de trabalho. Uma camada em GPU fica como
+com as tabelas de fasores, o LOD espectral e uma thread de trabalho. Uma camada em GPU fica como
 opcional para quando não há shaderpack. Ver [adr/ADR-0003](adr/ADR-0003-desenho-na-cpu.md).
 
 ## Navios (Expeditions)
@@ -138,15 +138,35 @@ No jogo (harness, distância 8, GL por software; tabela completa em [PLANO-DE-TE
 custa **~8 a 10 ms por quadro** neste contêiner (32,5 ms contra 22,8 ms da água vanilla na mesma câmera), dos quais
 ~5 ms são a malha com a cor, ~3,5 ms a montagem dos vértices no `Tessellator`, e o resto a rasterização em software.
 
-É caro para um processador fraco a 60 FPS. Próximos cortes, em ordem de ganho esperado:
+### Depois dos cortes de dezembro de 2026
 
-1. **Threads de trabalho**: a malha e a cor do quadro seguinte (tempo previsto) em paralelo enquanto o quadro atual é
-   desenhado. As entradas (máscaras, atenuações, componentes) já são imutáveis por quadro e o mesher não toca no
-   mundo: só falta o encanamento. Tira os ~5 ms da thread de desenho.
-2. **LOD temporal**: chunks longe (espaçamento ≥ 4) refeitos a 20 Hz, com interpolação linear dos vértices entre duas
-   avaliações.
-3. **VBO por chunk** com só a posição e a cor atualizadas, no lugar do `Tessellator` (onde o Angelica permitir).
-4. Camada em GPU (vertex shader) quando não há shaderpack: o custo de CPU vai a quase zero.
+Medido no pack real (TEOF 7.6 inteiro na nuvem, 4 núcleos, sem placa de vídeo, distância 4, sem shaderpack), com o
+JFR na thread principal do jogo. Num notebook com i7-10510U o mar era 24% dessa thread.
+
+| | Antes | Depois |
+|---|---|---|
+| Mar na thread principal, conforme a cena (amostras do JFR) | 46% a 52% | 7% a 16% |
+| CPU da thread principal por quadro | ~30 ms | ~21 ms |
+| Malha de um chunk (17 × 17, 64 componentes, 55 usadas, `:core:bench`, Java 21 com AVX2) | 91 µs | 19 µs |
+
+O que mudou:
+
+1. **Síntese vetorizável** (`GridEvaluator.evaluateFast`): cada componente tem os fasores da grade num plano contínuo e
+   a soma anda de 4 em 4 componentes sobre vetores simples, a forma que o C2 transforma em SIMD. O resultado é o mesmo
+   dentro da tolerância dos testes; o resumo das componentes (`fingerprintIsPinned`) não muda.
+2. **Malha noutra thread** (`MeshThread`, `SeaJob`): o quadro começa em `RenderGlobal.clipRenderersByFrustum`
+   (`OceanRenderer.beginFrame`), a malha, a cor e os vértices já empacotados saem da thread de trabalho enquanto o
+   terreno é desenhado, e o `draw` só copia o bloco pronto para o `Tessellator`. Se a thread não começou a tempo, a
+   principal faz o trabalho. O trabalho só vale para a câmera, o frustum e o instante com que foi pedido; se mudaram,
+   é refeito. Com shaderpack continua tudo na thread principal. Desliga com `-Doceanwaves.asyncMesh=false`.
+3. **Chunks atrás do terreno** (`TerrainVisibility`): chunk de mar que o Celeritas dá como escondido há mais de meio
+   segundo não é montado nem desenhado (cavernas, dentro de prédios). Volta no mesmo quadro em que aparece. Desliga
+   com `-Doceanwaves.terrainCulling=false`.
+4. **Costa refeita só quando muda** (`OceanChunks`): reler um chunk em rodízio só invalida as costas vizinhas se alguma
+   coluna mudou, e a cópia é por linhas inteiras.
+
+Ainda dá para cortar: LOD temporal dos chunks longe (20 Hz com interpolação), VBO por chunk, e a camada em GPU quando
+não há shaderpack. **[a verificar]** numa placa de vídeo, no Windows e com shaderpack.
 
 ## Próximas fases
 

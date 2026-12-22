@@ -162,6 +162,106 @@ public final class GridEvaluator {
         return t;
     }
 
+    /*
+     * O plano de fasores de cada componente numa grade m × m: P[q] = Tx[i]·Tz[j], q = j·m + i. Com ele o laço do
+     * caminho rápido corre pelos m² vértices de uma vez, e não por linhas de 18: a JIT só vetoriza de fato laços
+     * bem mais longos que um bloco desenrolado (com linhas curtas quase tudo cai na sobra escalar). Um vetor por
+     * componente, para todos os acessos do laço terem o mesmo índice.
+     */
+    private static final class Plane {
+
+        final float[][] re;
+        final float[][] im;
+
+        Plane(int components) {
+            re = new float[components][];
+            im = new float[components][];
+        }
+    }
+
+    private final Map<Long, Plane> planes = new HashMap<>();
+    private float[] weight = new float[0];
+
+    private Plane plane(double spacing, int m) {
+        long key = Double.doubleToLongBits(spacing) * 1021 + m;
+        Plane p = planes.get(key);
+        if (p == null) {
+            if (planes.size() > 16) {
+                planes.clear();
+            }
+            p = new Plane(waves.count);
+            planes.put(key, p);
+        }
+        return p;
+    }
+
+    /** O plano da componente c, montado na primeira vez em que ela é usada neste espaçamento. */
+    private static void fillPlane(Plane p, int c, float[][] tab, int m) {
+        float[] re = new float[m * m], im = new float[m * m];
+        float[] txr = tab[0], txi = tab[1], tzr = tab[2], tzi = tab[3];
+        int base = c * m;
+        for (int j = 0; j < m; j++) {
+            float zr = tzr[base + j], zi = tzi[base + j];
+            for (int i = 0; i < m; i++) {
+                re[j * m + i] = zr * txr[base + i] - zi * txi[base + i];
+                im[j * m + i] = zr * txi[base + i] + zi * txr[base + i];
+            }
+        }
+        p.re[c] = re;
+        p.im[c] = im;
+    }
+
+    /** Coeficientes de uma componente: η += e1·re + e2·im, Dx += x1·re + x2·im, Dz += z1·re + z2·im. */
+    private final float[] coef = new float[6 * BATCH];
+    private final int[] batch = new int[BATCH];
+    private static final int BATCH = 4;
+
+    private static void add4(float[] eta, float[] ddx, float[] ddz, int len, Plane p, int[] c, float[] k) {
+        float[] r0 = p.re[c[0]], r1 = p.re[c[1]], r2 = p.re[c[2]], r3 = p.re[c[3]];
+        float[] i0 = p.im[c[0]], i1 = p.im[c[1]], i2 = p.im[c[2]], i3 = p.im[c[3]];
+        float a0 = k[0], b0 = k[1], a1 = k[6], b1 = k[7], a2 = k[12], b2 = k[13], a3 = k[18], b3 = k[19];
+        for (int q = 0; q < len; q++) {
+            eta[q] += a0 * r0[q] + b0 * i0[q] + a1 * r1[q] + b1 * i1[q] + a2 * r2[q] + b2 * i2[q] + a3 * r3[q]
+                + b3 * i3[q];
+        }
+        a0 = k[2];
+        b0 = k[3];
+        a1 = k[8];
+        b1 = k[9];
+        a2 = k[14];
+        b2 = k[15];
+        a3 = k[20];
+        b3 = k[21];
+        for (int q = 0; q < len; q++) {
+            ddx[q] += a0 * r0[q] + b0 * i0[q] + a1 * r1[q] + b1 * i1[q] + a2 * r2[q] + b2 * i2[q] + a3 * r3[q]
+                + b3 * i3[q];
+        }
+        a0 = k[4];
+        b0 = k[5];
+        a1 = k[10];
+        b1 = k[11];
+        a2 = k[16];
+        b2 = k[17];
+        a3 = k[22];
+        b3 = k[23];
+        for (int q = 0; q < len; q++) {
+            ddz[q] += a0 * r0[q] + b0 * i0[q] + a1 * r1[q] + b1 * i1[q] + a2 * r2[q] + b2 * i2[q] + a3 * r3[q]
+                + b3 * i3[q];
+        }
+    }
+
+    private static void add1(float[] sum, int len, float[] re, float[] im, float a, float b) {
+        for (int q = 0; q < len; q++) {
+            sum[q] += a * re[q] + b * im[q];
+        }
+    }
+
+    private static void add1(float[] sum, int len, float[] re, float[] im, float a, float b, float[] w) {
+        for (int q = 0; q < len; q++) {
+            sum[q] += w[q] * (a * re[q] + b * im[q]);
+        }
+    }
+
     private void scratch3(int len) {
         if (eta.length < len) {
             scratch(len);
@@ -314,7 +414,9 @@ public final class GridEvaluator {
             s11 = lod.spacing(ox + ext, oz + ext);
         }
         float inv = n > 1 ? 1f / (n - 1) : 0f;
-        int used = 0;
+        int used = 0, queued = 0;
+        Plane plane = plane(spacing, m);
+        float[] k = coef;
         for (int c = 0; c < w.count; c++) {
             boolean partial = false;
             if (lod != null) {
@@ -329,6 +431,9 @@ public final class GridEvaluator {
                 partial = cw[0] != 1 || cw[1] != 1 || cw[2] != 1 || cw[3] != 1;
             }
             used = c + 1;
+            if (plane.re[c] == null) {
+                fillPlane(plane, c, tab, m);
+            }
             phasor(c, ox, oz, t, ph);
             // a borda começa um espaçamento antes: × e^{−i(kₓ+k_z)s} = conj(Tx[1])·conj(Tz[1]), da própria tabela
             int b1 = c * m + 1;
@@ -336,39 +441,50 @@ public final class GridEvaluator {
             float br = (float) (ph[0] * shr - ph[1] * shi), bi = (float) (ph[0] * shi + ph[1] * shr);
             double a = w.amplitude[c], qa = w.q[c] * a;
             float ca = (float) a, cdx = (float) (-qa * w.dirX[c]), cdz = (float) (-qa * w.dirZ[c]);
-            int base = c * m;
+            // e^{iθ} = (br + i·bi)·P[q]; η soma a parte real, o deslocamento a imaginária
+            if (!partial) {
+                int o = 6 * queued;
+                k[o] = ca * br;
+                k[o + 1] = -ca * bi;
+                k[o + 2] = cdx * bi;
+                k[o + 3] = cdx * br;
+                k[o + 4] = cdz * bi;
+                k[o + 5] = cdz * br;
+                batch[queued++] = c;
+                if (queued == BATCH) {
+                    add4(eta, ddx, ddz, len, plane, batch, k);
+                    queued = 0;
+                }
+                continue;
+            }
+            // o peso bilinear dos cantos do pedaço, estendido linearmente à borda (lá pode passar um pouco de
+            // [0, 1]: a borda só entra nas diferenças das normais, e a extrapolação é suave)
+            if (weight.length < len) {
+                weight = new float[len];
+            }
+            float[] wt = weight;
             for (int j = 0; j < m; j++) {
-                float rr = br * tzr[base + j] - bi * tzi[base + j];
-                float ri = br * tzi[base + j] + bi * tzr[base + j];
+                float v = (j - 1) * inv;
+                float wl = (float) (cw[0] + (cw[2] - cw[0]) * v);
+                float wr = (float) (cw[1] + (cw[3] - cw[1]) * v);
+                float dw = (wr - wl) * inv;
+                wl -= dw;
                 int row = j * m;
-                if (!partial) {
-                    for (int i = 0; i < m; i++) {
-                        float co = rr * txr[base + i] - ri * txi[base + i];
-                        float si = rr * txi[base + i] + ri * txr[base + i];
-                        int q = row + i;
-                        eta[q] += ca * co;
-                        ddx[q] += cdx * si;
-                        ddz[q] += cdz * si;
-                    }
-                } else {
-                    // o peso bilinear dos cantos do pedaço, estendido linearmente à borda (lá pode passar um pouco de
-                    // [0, 1]: a borda só entra nas diferenças das normais, e a extrapolação é suave)
-                    float v = (j - 1) * inv;
-                    float wl = (float) (cw[0] + (cw[2] - cw[0]) * v);
-                    float wr = (float) (cw[1] + (cw[3] - cw[1]) * v);
-                    float dw = (wr - wl) * inv;
-                    wl -= dw;
-                    for (int i = 0; i < m; i++) {
-                        float wt = wl + dw * i;
-                        float co = wt * (rr * txr[base + i] - ri * txi[base + i]);
-                        float si = wt * (rr * txi[base + i] + ri * txr[base + i]);
-                        int q = row + i;
-                        eta[q] += ca * co;
-                        ddx[q] += cdx * si;
-                        ddz[q] += cdz * si;
-                    }
+                for (int i = 0; i < m; i++) {
+                    wt[row + i] = wl + dw * i;
                 }
             }
+            float[] re = plane.re[c], im = plane.im[c];
+            add1(eta, len, re, im, ca * br, -ca * bi, wt);
+            add1(ddx, len, re, im, cdx * bi, cdx * br, wt);
+            add1(ddz, len, re, im, cdz * bi, cdz * br, wt);
+        }
+        for (int e = 0; e < queued; e++) {
+            float[] re = plane.re[batch[e]], im = plane.im[batch[e]];
+            int o = 6 * e;
+            add1(eta, len, re, im, k[o], k[o + 1]);
+            add1(ddx, len, re, im, k[o + 2], k[o + 3]);
+            add1(ddz, len, re, im, k[o + 4], k[o + 5]);
         }
         out.components = used;
         if (px.length < len) {

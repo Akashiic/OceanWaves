@@ -1,11 +1,13 @@
 package com.akashic.oceanwaves.mixin.mixins.client;
 
 import net.minecraft.client.renderer.RenderGlobal;
+import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.entity.EntityLivingBase;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import com.akashic.oceanwaves.client.OceanRenderer;
@@ -17,6 +19,12 @@ import com.akashic.oceanwaves.client.OceanRenderer;
  */
 @Mixin(RenderGlobal.class)
 public abstract class RenderGlobalOceanPassMixin {
+
+    /** A câmera do quadro acabou de ficar pronta: a malha do mar começa a ser feita na outra thread. */
+    @Inject(method = "clipRenderersByFrustum", at = @At("RETURN"))
+    private void oceanwaves$beginSea(ICamera camera, float partialTicks, CallbackInfo ci) {
+        OceanRenderer.INSTANCE.beginFrame(partialTicks);
+    }
 
     @Inject(method = "sortAndRender", at = @At("RETURN"))
     private void oceanwaves$drawSea(EntityLivingBase viewer, int pass, double partialTicks,
