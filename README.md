@@ -43,7 +43,7 @@ O que ainda não tem, e a comparação com o oceano do Physics Mod: [docs/PESQUI
 | Multijogador: o mesmo mar e o mesmo relógio | **visto**: cliente TEOF no Crucible, resumo das ondas igual nos dois lados, relógio assentando em 20 TPS |
 | Shaderpacks (BSL, Complementary) | **integrado e visto**: o mar passa pelo programa de água do pack (reflexos, refração, sombra) ([ADR-0004](docs/adr/ADR-0004-shaderpacks.md)) |
 | Mirai, modo de compatibilidade (DragonAPI sem Angelica) | **a verificar** |
-| Desempenho numa placa de vídeo | **a verificar**; sem GPU, 8 chunks: ~8 a 10 ms por quadro no ambiente de desenvolvimento, ~6 a 20 ms no pack real |
+| Desempenho numa placa de vídeo | **a verificar**; no pack real sem GPU, distância de 4 chunks: 7% a 16% da thread principal conforme a cena (era cerca de metade), ver [ARQUITETURA](docs/ARQUITETURA.md#desempenho-medido) |
 | Mundos com ondas: só os da configuração, pelo nome (padrão: `Akashic/Spawn`, o spawn do servidor), no mundo inteiro | feito e **visto** no servidor do Forbidden com o cliente TEOF: ondas no `Akashic/Spawn`, água vanilla no `world` ([relatório](docs/TESTES-AMBIENTE-REAL.md)). Opcional: limitar a um círculo (`regiao`), com a borda tratada como costa |
 | Navios do Expeditions nas ondas | feito no Expeditions (branch `claude/minecraft-ocean-physics-mod-n82b79`, `OceanWavesSea`); **visto**: o galeão subindo, caturrando e balançando com as ondas do `Akashic/Spawn` no servidor do Forbidden; e agora à deriva no plano (avanço, deriva e guinada pelas mesmas componentes: oscilação, deriva média, Stokes; vento, âncora, fundo; [DERIVA.md do Expeditions](https://github.com/Akashiic/Expeditions/blob/claude/minecraft-ocean-physics-mod-n82b79/docs/DERIVA.md)) ([como](docs/ARQUITETURA.md#navios-expeditions)) |
 | Barcos vanilla, entidades, névoa submersa, esteiras, camada GPU | próximas fases |
@@ -78,7 +78,8 @@ ondas; `/ondas ligar`/`desligar` valem até o servidor reiniciar.
 cai até zero nela pelo mesmo limite de gradiente da costa, então a superfície nunca dobra nem dá degrau.
 
 F3 mostra o estado, o custo por quadro e o relógio. Chaves: `-Doceanwaves.disable=true` (mod inerte no cliente),
-`-Doceanwaves.topFace.disable=true` (a face vanilla volta, para depurar).
+`-Doceanwaves.topFace.disable=true` (a face vanilla volta, para depurar), `-Doceanwaves.asyncMesh=false` (malha na
+thread principal), `-Doceanwaves.terrainCulling=false` (não esconde os chunks de mar atrás do terreno).
 
 ## Build
 

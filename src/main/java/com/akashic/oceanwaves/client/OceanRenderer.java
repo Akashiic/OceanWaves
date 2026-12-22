@@ -7,7 +7,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.renderer.culling.Frustrum;
-import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.client.renderer.texture.TextureMap;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.AxisAlignedBB;
@@ -17,10 +16,6 @@ import org.lwjgl.opengl.GL11;
 
 import com.akashic.oceanwaves.OceanConfig;
 import com.akashic.oceanwaves.OceanWavesMod;
-import com.akashic.oceanwaves.core.Attenuation;
-import com.akashic.oceanwaves.core.FloatBuffer;
-import com.akashic.oceanwaves.core.OceanMesher;
-import com.akashic.oceanwaves.core.SpectralLod;
 import com.akashic.oceanwaves.core.WaveSet;
 
 /**
@@ -29,7 +24,7 @@ import com.akashic.oceanwaves.core.WaveSet;
  *
  * <p>
  * Por quadro: os chunks de mar dentro do alcance e do campo de visão, do mais perto para o mais longe; para cada
- * um, o espaçamento que a distância pede, a malha ({@link OceanMesher}) com a atenuação da costa do chunk, e os
+ * um, o espaçamento que a distância pede, a malha ({@link SeaJob}) com a atenuação da costa do chunk, e os
  * vértices no {@link Tessellator} (que o Angelica intercepta e desenha no pipeline dele, com ou sem shader). A cor de
  * cada vértice leva a cor da água do bioma, a luz do mundo (mapa de luz), e, sem shader, um sombreamento: difusa do
  * sol, reflexo do céu pelo termo de Fresnel (Schlick), brilho especular do sol (Blinn-Phong) e a espuma das cristas.
@@ -41,13 +36,10 @@ public final class OceanRenderer {
 
     private final OceanChunks chunks = new OceanChunks();
     private final WaterTexture texture = new WaterTexture();
-    private final FloatBuffer buffer = new FloatBuffer();
-    private final List<OceanChunks.Column> visible = new ArrayList<>();
-    private final double[] neighbours = new double[4];
-    private final SurfaceShader shader = new SurfaceShader();
+    private final SeaJob main = new SeaJob(false);
+    private final SeaJob shadowJob = new SeaJob(true);
+    private final MeshThread worker = new MeshThread();
     private final ViewCone cone = new ViewCone();
-    private final EdgeFade edge = new EdgeFade();
-    private OceanMesher mesher;
     private int meshedVersion = -1;
     private boolean failed;
 
@@ -59,11 +51,12 @@ public final class OceanRenderer {
     private double avgGl;
     int lastChunks;
     int lastQuads;
-    int lastComponents;
     private double avgMesh;
     private double avgDraw;
 
     private static final long REBUILD_BUDGET_NANOS = 3_000_000L;
+    private static final long LIGHT_INTERVAL_NANOS = 50_000_000L;
+    private long lastLight;
     private int[] spiral = new int[0];
     private int spiralRadius = -1;
 
@@ -120,6 +113,25 @@ public final class OceanRenderer {
     String lastPhase = "?";
     double lastCamX, lastCamZ;
 
+    /**
+     * Chamado com a câmera do quadro pronta e antes do terreno (o fim de {@code clipRenderersByFrustum}): escolhe os
+     * chunks e manda a conta da malha para a outra thread. Enquanto o jogo desenha o terreno, as entidades e os blocos
+     * com desenho próprio, a malha fica pronta. É a malha deste mesmo quadro: mesma câmera, mesmo instante.
+     */
+    public void beginFrame(float partialTicks) {
+        if (failed || !async || !ClientSea.active() || ShaderPacks.inUse()) {
+            return;
+        }
+        try {
+            worker.finish();
+            if (prepare(main, partialTicks)) {
+                worker.start(main);
+            }
+        } catch (RuntimeException e) {
+            fail(e);
+        }
+    }
+
     /** Chamado no fim do passe 1 do terreno. */
     public void render(float partialTicks) {
         if (failed || !ClientSea.active()) {
@@ -135,10 +147,24 @@ public final class OceanRenderer {
         try {
             draw(partialTicks, shadow);
         } catch (RuntimeException e) {
-            // nunca derrubar o jogo por causa do mar: desliga e explica
-            failed = true;
-            OceanWavesMod.LOG.error("O desenho do mar falhou e foi desligado nesta sessão", e);
+            fail(e);
         }
+    }
+
+    /** Nunca derrubar o jogo por causa do mar: desliga e explica. */
+    private void fail(RuntimeException e) {
+        failed = true;
+        OceanWavesMod.LOG.error("O desenho do mar falhou e foi desligado nesta sessão", e);
+    }
+
+    /** Desligar com {@code -Doceanwaves.asyncMesh=false}: a malha volta a ser feita na hora do desenho. */
+    static volatile boolean async = !"false".equals(System.getProperty("oceanwaves.asyncMesh"));
+
+    private long frame;
+
+    /** Um quadro novo (RenderTickEvent). */
+    public void newFrame() {
+        frame++;
     }
 
     /*
@@ -146,41 +172,62 @@ public final class OceanRenderer {
      * grossa própria (células de 4 blocos ou mais: o mapa de sombra tem pouca resolução, e com shaderpack cada vértice
      * custa caro no Tessellator do Angelica), sem recorte da câmera (a luz vê o que a câmera não vê).
      */
-    private long frame;
-    private final FloatBuffer shadowBuffer = new FloatBuffer();
-
-    /** Um quadro novo (RenderTickEvent). */
-    public void newFrame() {
-        frame++;
+    private void draw(float partial, boolean shadow) {
+        Minecraft mc = Minecraft.getMinecraft();
+        long t0 = System.nanoTime();
+        SeaJob job = shadow ? shadowJob : main;
+        // a malha adiantada só vale para esta mesma câmera (outro desenho do mundo no mesmo quadro tem a dele)
+        if (!worker.finish() || shadow || !job.matches(mc, partial)) {
+            if (!prepare(job, partial)) {
+                return;
+            }
+            job.mesh();
+        }
+        long t1 = System.nanoTime();
+        submit(mc, mc.theWorld, partial, job);
+        long t2 = System.nanoTime();
+        if (shadow) {
+            // as medidas do F3 e do harness são as da passagem principal
+            return;
+        }
+        // o que a thread do jogo gastou: escolher os chunks e esperar a malha (ou fazê-la)
+        lastMeshNanos = t1 - t0 + job.takePrepareNanos();
+        lastDrawNanos = t2 - t1;
+        lastChunks = job.visible.size();
+        lastQuads = job.quads;
+        avgMesh += (lastMeshNanos - avgMesh) * 0.05;
+        avgDraw += (lastDrawNanos - avgDraw) * 0.05;
+        avgGl += (lastGlNanos - avgGl) * 0.05;
     }
 
-    private void draw(float partial, boolean shadow) {
+    /** Tudo o que lê o mundo, na thread do jogo: chunks, costa, luz e as cores do céu. Falso: nada a desenhar. */
+    private boolean prepare(SeaJob job, float partial) {
         Minecraft mc = Minecraft.getMinecraft();
         World world = mc.theWorld;
         EntityLivingBase view = mc.renderViewEntity;
         if (world == null || view == null) {
-            return;
+            return false;
         }
+        boolean shadow = job.shadow;
+        long t0 = System.nanoTime();
         chunks.attach(world);
         WaveSet waves = ClientSea.waves();
-        if (ClientSea.version() != meshedVersion || mesher == null) {
-            mesher = new OceanMesher(waves);
+        if (ClientSea.version() != meshedVersion) {
             meshedVersion = ClientSea.version();
             chunks.invalidateAll();
         }
-        double camX = RenderManager.renderPosX, camY = RenderManager.renderPosY, camZ = RenderManager.renderPosZ;
+        job.begin(mc, view, partial, waves);
+        double camX = job.camX, camY = job.camY, camZ = job.camZ;
         lastCamX = camX;
         lastCamZ = camZ;
-        double rest = ClientSea.restLevel();
-        double t = ClientSea.time(partial);
-        long t0 = System.nanoTime();
+        double rest = job.rest;
         int radius = mc.gameSettings.renderDistanceChunks;
         int ccx = (int) Math.floor(camX) >> 4, ccz = (int) Math.floor(camZ) >> 4;
         chunks.prune(ccx, ccz, radius);
         Frustrum frustum = new Frustrum();
         frustum.setPosition(camX, camY, camZ);
         double reach = waves.maxAmplitude + waves.meanLevel + 1;
-        visible.clear();
+        List<OceanChunks.Column> visible = job.visible;
         boolean shaders = ShaderPacks.inUse();
         if (shaders) {
             cone.set(mc, view, partial, camX, camY, camZ);
@@ -195,36 +242,32 @@ public final class OceanRenderer {
         long budget = t0 + REBUILD_BUDGET_NANOS;
         for (int o = 0; o < order.length; o += 2) {
             int dx = order[o], dz = order[o + 1];
-            {
-                OceanChunks.Column c = chunks.get(ccx + dx, ccz + dz);
-                if (!c.dirty && chunks.arrived(c)) {
-                    c.dirty = true;
-                }
-                if (c.dirty) {
-                    if (rebuilds >= OceanConfig.rebuildsPerFrame && dx * dx + dz * dz > 4
-                        && System.nanoTime() > budget) {
-                        continue;
-                    }
-                    chunks.rebuild(c);
-                    rebuilds++;
-                }
-                if (!c.any) {
+            OceanChunks.Column c = chunks.get(ccx + dx, ccz + dz);
+            if (!c.dirty && chunks.arrived(c)) {
+                c.dirty = true;
+            }
+            if (c.dirty) {
+                if (rebuilds >= OceanConfig.rebuildsPerFrame && dx * dx + dz * dz > 4 && System.nanoTime() > budget) {
                     continue;
                 }
-                double x0 = c.cx * 16.0, z0 = c.cz * 16.0;
-                AxisAlignedBB box = AxisAlignedBB
-                    .getBoundingBox(x0 - 4, rest - reach, z0 - 4, x0 + 20, rest + reach, z0 + 20);
-                // com shaderpack o Iris não atualiza o frustum vanilla (ClippingHelperImpl) para a câmera: visto no
-                // BSL,
-                // ele descartava quase todos os chunks. Ali o recorte fica com o pipeline do pack.
-                if (shadow) {
-                    // a luz vê o que a câmera não vê: tudo no alcance
-                } else if (shaders ? !cone.contains(x0 + 8, rest, z0 + 8, coneRadius)
-                    : !frustum.isBoundingBoxInFrustum(box)) {
-                        continue;
-                    }
-                visible.add(c);
+                chunks.rebuild(c);
+                rebuilds++;
             }
+            if (!c.any) {
+                continue;
+            }
+            double x0 = c.cx * 16.0, z0 = c.cz * 16.0;
+            AxisAlignedBB box = AxisAlignedBB
+                .getBoundingBox(x0 - 4, rest - reach, z0 - 4, x0 + 20, rest + reach, z0 + 20);
+            // com shaderpack o Iris não atualiza o frustum vanilla (ClippingHelperImpl) para a câmera: visto no
+            // BSL, ele descartava quase todos os chunks. Ali o recorte fica com o pipeline do pack.
+            if (shadow) {
+                // a luz vê o que a câmera não vê: tudo no alcance
+            } else if (shaders ? !cone.contains(x0 + 8, rest, z0 + 8, coneRadius)
+                : !frustum.isBoundingBoxInFrustum(box) || hiddenByTerrain(c, rest, reach)) {
+                    continue;
+                }
+            visible.add(c);
         }
         // do mais perto para o mais longe
         visible.sort((a, b) -> Double.compare(dist2(a, camX, camZ), dist2(b, camX, camZ)));
@@ -233,8 +276,10 @@ public final class OceanRenderer {
                 chunks.rebuildShore(c, waves);
             }
         }
-        // a luz muda devagar: alguns chunks por quadro
-        if (!visible.isEmpty()) {
+        // a luz muda devagar: alguns chunks por vez, no máximo 20 vezes por segundo (o mundo não muda mais rápido que
+        // isso; por quadro, o custo crescia com o FPS)
+        if (!visible.isEmpty() && t0 - lastLight >= LIGHT_INTERVAL_NANOS) {
+            lastLight = t0;
             for (int i = 0; i < 3; i++) {
                 OceanChunks.Column r = visible.get(Math.floorMod(chunks.nextLightCursor(), visible.size()));
                 // a cada volta, um dos três relê as colunas também (mudanças de bloco cujo aviso se perdeu)
@@ -245,61 +290,39 @@ public final class OceanRenderer {
                 }
             }
         }
-
-        double minSpacing = shadow ? Math.max(4, OceanConfig.minSpacing) : OceanConfig.minSpacing;
-        FloatBuffer buffer = shadow ? shadowBuffer : this.buffer;
-        SpectralLod lod = new SpectralLod(camX, camY, camZ, rest, minSpacing, OceanConfig.lodFactor, 2.5, 5.0);
-        mesher.grid()
-            .beginFrame(t, ccx - radius - 1, ccz - radius - 1, 2 * radius + 3, 2 * radius + 3, 16);
-        shader.frame(world, view, partial, ShaderPacks.inUse(), texture.tint(), waves.significantHeight);
-        edge.frame(camX, camZ, radius * 16.0, waves);
-        buffer.clear();
-        int[] starts = new int[visible.size() + 1];
-        int quads = 0;
-        for (int i = 0; i < visible.size(); i++) {
-            OceanChunks.Column c = visible.get(i);
-            starts[i] = buffer.size;
-            double s = OceanMesher.spacingFor(lod, c.cx, c.cz, minSpacing);
-            neighbours[0] = OceanMesher.spacingFor(lod, c.cx - 1, c.cz, minSpacing);
-            neighbours[1] = OceanMesher.spacingFor(lod, c.cx + 1, c.cz, minSpacing);
-            neighbours[2] = OceanMesher.spacingFor(lod, c.cx, c.cz - 1, minSpacing);
-            neighbours[3] = OceanMesher.spacingFor(lod, c.cx, c.cz + 1, minSpacing);
-            shader.chunk(c, camX, camY, camZ, rest);
-            Attenuation att = OceanConfig.edgeFade ? edge.around(c.shore, c.cx * 16.0, c.cz * 16.0) : c.shore;
-            quads += mesher.mesh(c.cx, c.cz, s, neighbours, c.open, t, lod, att, shader, buffer);
-        }
-        starts[visible.size()] = buffer.size;
-        long t1 = System.nanoTime();
-
-        submit(mc, world, partial, camX, camY, camZ, rest, starts, buffer);
-        long t2 = System.nanoTime();
-        if (shadow) {
-            // as medidas do F3 e do harness são as da passagem principal
-            return;
-        }
-
-        lastMeshNanos = t1 - t0;
-        lastDrawNanos = t2 - t1;
-        lastChunks = visible.size();
-        lastQuads = quads;
-        lastComponents = waves.count;
-        avgMesh += (lastMeshNanos - avgMesh) * 0.05;
-        avgDraw += (lastDrawNanos - avgDraw) * 0.05;
-        avgGl += (lastGlNanos - avgGl) * 0.05;
+        job.ready(world, view, texture.tint(), radius, ccx, ccz);
+        job.prepareNanos = System.nanoTime() - t0;
+        return true;
     }
+
+    /**
+     * O terreno tapa este chunk de mar inteiro (dentro de casa, em caverna, no porão de um navio de pedra)? Quem sabe é
+     * o Celeritas do Angelica, que já percorre as seções visíveis da câmera. A resposta dele pode vir um ou dois
+     * quadros atrasada: um chunk só some depois de {@link #HIDE_AFTER_NANOS} escondido, e volta na hora.
+     */
+    private boolean hiddenByTerrain(OceanChunks.Column c, double rest, double reach) {
+        double x0 = c.cx * 16.0, z0 = c.cz * 16.0;
+        long now = System.nanoTime();
+        if (!TerrainVisibility.known()
+            || TerrainVisibility.visible(x0 - 2, rest - reach, z0 - 2, x0 + 18, rest + reach, z0 + 18)) {
+            c.seenAt = now;
+            return false;
+        }
+        return now - c.seenAt > HIDE_AFTER_NANOS;
+    }
+
+    private static final long HIDE_AFTER_NANOS = 500_000_000L;
 
     private static double dist2(OceanChunks.Column c, double x, double z) {
         double dx = c.cx * 16 + 8 - x, dz = c.cz * 16 + 8 - z;
         return dx * dx + dz * dz;
     }
 
-    private static double sq(double v) {
-        return v * v;
-    }
-
-    private void submit(Minecraft mc, World world, float partial, double camX, double camY, double camZ, double rest,
-        int[] starts, FloatBuffer buffer) {
-        boolean own = shader.own;
+    private void submit(Minecraft mc, World world, float partial, SeaJob job) {
+        if (job.vertices == 0) {
+            return;
+        }
+        boolean own = job.shader.own;
         boolean depthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
         boolean cull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
         boolean blend = GL11.glIsEnabled(GL11.GL_BLEND);
@@ -319,26 +342,7 @@ public final class OceanRenderer {
         }
         try {
             tess.startDrawingQuads();
-            float[] d = buffer.data;
-            for (int i = 0; i + 1 < starts.length; i++) {
-                OceanChunks.Column c = visible.get(i);
-                double ox = c.cx * 16.0, oz = c.cz * 16.0;
-                // a textura se repete a cada bloco: a coordenada vai pequena (precisão do float longe da origem)
-                double tu = (c.cx & 63) * 16.0, tv = (c.cz & 63) * 16.0;
-                tess.setTranslation(ox - camX, rest - camY, oz - camZ);
-                for (int k = starts[i]; k < starts[i + 1]; k += OceanMesher.FLOATS) {
-                    int rgba = Float.floatToRawIntBits(d[k + 9]);
-                    tess.setColorRGBA(rgba >>> 24, rgba >> 16 & 255, rgba >> 8 & 255, rgba & 255);
-                    if (!own) {
-                        int col = Math.min(15, Math.max(0, (int) d[k + 7]))
-                            + 16 * Math.min(15, Math.max(0, (int) d[k + 8]));
-                        tess.setBrightness(c.light[col]);
-                    }
-                    tess.setNormal(d[k + 3], d[k + 4], d[k + 5]);
-                    // a textura acompanha a posição de repouso das partículas da superfície
-                    tess.addVertexWithUV(d[k], d[k + 1], d[k + 2], tu + d[k + 7], tv + d[k + 8]);
-                }
-            }
+            job.fill(tess);
             long d0 = System.nanoTime();
             lastProgram = org.lwjgl.opengl.GL11.glGetInteger(org.lwjgl.opengl.GL20.GL_CURRENT_PROGRAM);
             lastPhase = IrisBridge.phase();
@@ -346,7 +350,6 @@ public final class OceanRenderer {
             lastGlNanos = System.nanoTime() - d0;
         } finally {
             IrisBridge.end();
-            tess.setTranslation(0, 0, 0);
             GL11.glDepthMask(depthMask);
             if (cull) {
                 GL11.glEnable(GL11.GL_CULL_FACE);

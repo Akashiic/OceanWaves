@@ -34,6 +34,8 @@ final class OceanChunks implements IWorldAccess {
         boolean loaded;
         boolean dirty = true;
         boolean shoreDirty = true;
+        /** A última vez em que o terreno deixava ver este chunk ({@code System.nanoTime}). */
+        long seenAt = System.nanoTime();
         ShoreField shore;
 
         Column(int cx, int cz) {
@@ -46,8 +48,12 @@ final class OceanChunks implements IWorldAccess {
     private World world;
     private int lightCursor;
 
+    /**
+     * A chave de um chunk. Embaralhada: o {@code hashCode} de um Long é a metade de cima xor a de baixo, e com (cx, cz)
+     * crus todos os chunks em volta da câmera caíam em poucas posições da tabela (listas e árvores a cada busca).
+     */
     private static long key(int cx, int cz) {
-        return ((long) cx << 32) ^ (cz & 0xFFFFFFFFL);
+        return (((long) cx << 32) ^ (cz & 0xFFFFFFFFL)) * 0x9E3779B97F4A7C15L;
     }
 
     void attach(World w) {
@@ -139,8 +145,17 @@ final class OceanChunks implements IWorldAccess {
         }
     }
 
-    /** Relê as colunas de um chunk. Verdadeiro se leu (o chunk estava carregado). */
+    /**
+     * Relê as colunas de um chunk avisado de uma mudança, ou lido pela primeira vez. Verdadeiro se leu (o chunk estava
+     * carregado). O aviso vem também para mudanças de luz e de blocos que não são água: se as colunas ficaram iguais, a
+     * costa também fica (ela é a parte cara, e um aviso refazia a de 25 chunks).
+     */
     boolean rebuild(Column c) {
+        if (c.loaded) {
+            c.dirty = false;
+            refresh(c);
+            return c.loaded;
+        }
         return read(c, true);
     }
 
@@ -155,6 +170,7 @@ final class OceanChunks implements IWorldAccess {
         c.any = false;
         if (!c.loaded) {
             java.util.Arrays.fill(c.open, false);
+            java.util.Arrays.fill(c.depth, 0);
             return false;
         }
         int y = ClientSea.seaLevel() - 1;
@@ -271,19 +287,27 @@ final class OceanChunks implements IWorldAccess {
         float[] depth = new float[size * size];
         int ox = (c.cx << 4) - m, oz = (c.cz << 4) - m;
         com.akashic.oceanwaves.core.SeaRegion region = ClientSea.region();
-        for (int z = 0; z < size; z++) {
-            for (int x = 0; x < size; x++) {
-                int wx = ox + x, wz = oz + z;
-                Column n = map.get(key(wx >> 4, wz >> 4));
-                int i = z * size + x;
-                if (n == null || n.dirty || !n.loaded) {
-                    // desconhecido conta como mar, menos fora da região (a borda dela é costa)
-                    open[i] = region.containsColumn(wx, wz);
-                    depth[i] = 64;
-                } else {
-                    int j = (wz & 15) * 16 + (wx & 15);
-                    open[i] = n.open[j];
-                    depth[i] = n.depth[j];
+        for (int cz = oz >> 4; cz <= oz + size - 1 >> 4; cz++) {
+            for (int cx = ox >> 4; cx <= ox + size - 1 >> 4; cx++) {
+                Column n = map.get(key(cx, cz));
+                // Um chunk já lido e avisado de uma mudança vale pelo que se sabe dele: se a releitura achar diferença,
+                // esta costa é refeita.
+                boolean known = n != null && n.loaded;
+                int x0 = Math.max(0, (cx << 4) - ox), x1 = Math.min(size, (cx << 4) + 16 - ox);
+                int z0 = Math.max(0, (cz << 4) - oz), z1 = Math.min(size, (cz << 4) + 16 - oz);
+                for (int z = z0; z < z1; z++) {
+                    int i = z * size + x0;
+                    if (known) {
+                        int j = (oz + z & 15) * 16 + (ox + x0 & 15);
+                        System.arraycopy(n.open, j, open, i, x1 - x0);
+                        System.arraycopy(n.depth, j, depth, i, x1 - x0);
+                        continue;
+                    }
+                    for (int x = x0; x < x1; x++, i++) {
+                        // desconhecido conta como mar, menos fora da região (a borda dela é costa)
+                        open[i] = region.containsColumn(ox + x, oz + z);
+                        depth[i] = 64;
+                    }
                 }
             }
         }

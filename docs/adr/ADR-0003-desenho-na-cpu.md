@@ -28,8 +28,8 @@ todo shaderpack recebe.
 
 ## Consequências
 
-* Custo de CPU por quadro (medido: ~8 ms de CPU com 8 chunks num contêiner fraco); cortes planejados: threads,
-  LOD temporal, VBO, camada GPU (ARQUITETURA.md).
+* Custo de CPU por quadro (medido: ~8 ms de CPU com 8 chunks num contêiner fraco); a thread de malha e o
+  recorte pelo terreno vieram em 12/2026; faltam LOD temporal, VBO, camada GPU (ARQUITETURA.md).
 * Sem iluminação por pixel sem shaderpack: a luz é por vértice (com relevo exagerado e a textura animada para o
   detalhe).
 * **[a verificar]** com o Angelica real: que a face some na montagem do Celeritas; que o Iris aplica o programa de
