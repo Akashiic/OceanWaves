@@ -349,6 +349,7 @@ public final class OceanRenderer {
             tess.draw();
             lastGlNanos = System.nanoTime() - d0;
         } finally {
+            job.release(tess);
             IrisBridge.end();
             GL11.glDepthMask(depthMask);
             if (cull) {
