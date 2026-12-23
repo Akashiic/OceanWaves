@@ -1,5 +1,7 @@
 package com.akashic.oceanwaves.core;
 
+import java.util.Arrays;
+
 /**
  * A atenuação das ondas perto da costa, calculada das colunas de água de uma região retangular do mundo.
  *
@@ -57,6 +59,50 @@ public final class ShoreField implements Attenuation {
      */
     public static ShoreField build(int originX, int originZ, int w, int h, boolean[] open, float[] depth,
         double shoreWidth, double breakerIndex, double significantHeight, double lipschitz, double maxDisplacement) {
+        if (openSea(open, depth, w * h, breakerIndex, Math.max(0.01, significantHeight))) {
+            // mar aberto e fundo até onde a conta alcança: ela dá o mesmo valor em todo canto
+            float[] same = new float[(w + 1) * (h + 1)];
+            Arrays.fill(same, maxDisplacement > 0 ? fromB(toB(1, limited(lipschitz)), limited(lipschitz)) : 1);
+            return new ShoreField(originX, originZ, w, h, same);
+        }
+        return buildAll(
+            originX,
+            originZ,
+            w,
+            h,
+            open,
+            depth,
+            shoreWidth,
+            breakerIndex,
+            significantHeight,
+            lipschitz,
+            maxDisplacement);
+    }
+
+    /** Nenhuma terra e nenhum fundo raso o bastante para tirar altura das ondas. É o caso da maior parte do oceano. */
+    private static boolean openSea(boolean[] open, float[] depth, int n, double breakerIndex, double hs) {
+        for (int i = 0; i < n; i++) {
+            if (!open[i] || breakerIndex * depth[i] < hs) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static double limited(double lipschitz) {
+        return Math.max(1e-6, Math.min(0.999, lipschitz));
+    }
+
+    private static float toB(float a, double l) {
+        return (float) (-Math.log(1 - l * a) / l);
+    }
+
+    private static float fromB(float b, double l) {
+        return (float) Math.min(1, (1 - Math.exp(-l * b)) / l);
+    }
+
+    static ShoreField buildAll(int originX, int originZ, int w, int h, boolean[] open, float[] depth,
+        double shoreWidth, double breakerIndex, double significantHeight, double lipschitz, double maxDisplacement) {
         int cw = w + 1, ch = h + 1;
         float[] f = new float[cw * ch];
         float[] d = new float[cw * ch];
@@ -100,13 +146,13 @@ public final class ShoreField implements Attenuation {
             out[i] = (float) (shore * bottom);
         }
         if (maxDisplacement > 0) {
-            double l = Math.max(1e-6, Math.min(0.999, lipschitz));
+            double l = limited(lipschitz);
             for (int i = 0; i < out.length; i++) {
-                out[i] = (float) (-Math.log(1 - l * out[i]) / l);
+                out[i] = toB(out[i], l);
             }
             lipschitzClamp(out, cw, ch, 1 / (1.5 * maxDisplacement * Math.sqrt(2)));
             for (int i = 0; i < out.length; i++) {
-                out[i] = (float) Math.min(1, (1 - Math.exp(-l * out[i])) / l);
+                out[i] = fromB(out[i], l);
             }
         }
         return new ShoreField(originX, originZ, w, h, out);
@@ -170,7 +216,7 @@ public final class ShoreField implements Attenuation {
     public static double influenceRadius(double shoreWidth, double lipschitz, double maxDisplacement) {
         double r = shoreWidth;
         if (maxDisplacement > 0) {
-            double l = Math.max(1e-6, Math.min(0.999, lipschitz));
+            double l = limited(lipschitz);
             double bMax = -Math.log(1 - l) / l;
             double g = 1 / (1.5 * maxDisplacement * Math.sqrt(2));
             r = Math.max(r, bMax / g);

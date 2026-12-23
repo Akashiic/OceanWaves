@@ -274,8 +274,12 @@ final class OceanChunks implements IWorldAccess {
         return lightCursor++;
     }
 
-    /** A atenuação da costa de um chunk, das colunas dele e dos vizinhos (vizinho desconhecido conta como mar). */
-    void rebuildShore(Column c, WaveSet waves) {
+    /**
+     * O que a atenuação da costa de um chunk precisa, das colunas dele e dos vizinhos (vizinho desconhecido conta como
+     * mar). A partir daqui a costa dele está em dia até a próxima mudança: quem chama faz a conta, aqui ou noutra
+     * thread.
+     */
+    ShoreInput shoreInput(Column c, WaveSet waves) {
         c.shoreDirty = false;
         // a folga tem de cobrir o alcance inteiro da atenuação (a costa e o limite de gradiente): com menos, dois
         // chunks vizinhos calculam valores diferentes na borda comum e a superfície abre uma fresta ali
@@ -283,9 +287,10 @@ final class OceanChunks implements IWorldAccess {
             .ceil(ShoreField.influenceRadius(ClientSea.shoreWidth(), waves.lipschitz, waves.maxDisplacement)) + 1;
         m = Math.min(m, 32);
         int size = 16 + 2 * m;
-        boolean[] open = new boolean[size * size];
-        float[] depth = new float[size * size];
         int ox = (c.cx << 4) - m, oz = (c.cz << 4) - m;
+        ShoreInput in = new ShoreInput(ox, oz, size, waves);
+        boolean[] open = in.open;
+        float[] depth = in.depth;
         com.akashic.oceanwaves.core.SeaRegion region = ClientSea.region();
         for (int cz = oz >> 4; cz <= oz + size - 1 >> 4; cz++) {
             for (int cx = ox >> 4; cx <= ox + size - 1 >> 4; cx++) {
@@ -311,18 +316,7 @@ final class OceanChunks implements IWorldAccess {
                 }
             }
         }
-        c.shore = ShoreField.build(
-            ox,
-            oz,
-            size,
-            size,
-            open,
-            depth,
-            ClientSea.shoreWidth(),
-            ClientSea.breakerIndex(),
-            waves.significantHeight,
-            waves.lipschitz,
-            waves.maxDisplacement);
+        return in;
     }
 
     private void markChunk(int cx, int cz) {

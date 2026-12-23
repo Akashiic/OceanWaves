@@ -39,6 +39,9 @@ public final class OceanRenderer {
     private final SeaJob main = new SeaJob(false);
     private final SeaJob shadowJob = new SeaJob(true);
     private final MeshThread worker = new MeshThread();
+    private final ShoreThread shores = new ShoreThread();
+    private final List<OceanChunks.Column> stale = new ArrayList<>();
+    private final List<ShoreInput> inputs = new ArrayList<>();
     private final ViewCone cone = new ViewCone();
     private int meshedVersion = -1;
     private boolean failed;
@@ -160,6 +163,12 @@ public final class OceanRenderer {
     /** Desligar com {@code -Doceanwaves.asyncMesh=false}: a malha volta a ser feita na hora do desenho. */
     static volatile boolean async = !"false".equals(System.getProperty("oceanwaves.asyncMesh"));
 
+    /** Desligar com {@code -Doceanwaves.asyncShore=false}: a costa volta a ser feita na thread do jogo. */
+    static volatile boolean asyncShore = !"false".equals(System.getProperty("oceanwaves.asyncShore"));
+
+    /** Até este tanto de chunks a costa é feita na hora: custa menos que passar adiante, e sai já neste quadro. */
+    private static final int FEW_SHORES = 2;
+
     private long frame;
 
     /** Um quadro novo (RenderTickEvent). */
@@ -239,6 +248,7 @@ public final class OceanRenderer {
         // fraco, shaderpack, logo depois de um teleporte) um limite fixo por quadro deixava buracos por dezenas de
         // segundos.
         int[] order = spiral(radius);
+        stale.clear();
         long budget = t0 + REBUILD_BUDGET_NANOS;
         for (int o = 0; o < order.length; o += 2) {
             int dx = order[o], dz = order[o + 1];
@@ -256,6 +266,9 @@ public final class OceanRenderer {
             if (!c.any) {
                 continue;
             }
+            if (c.shoreDirty || c.shore == null) {
+                stale.add(c);
+            }
             double x0 = c.cx * 16.0, z0 = c.cz * 16.0;
             AxisAlignedBB box = AxisAlignedBB
                 .getBoundingBox(x0 - 4, rest - reach, z0 - 4, x0 + 20, rest + reach, z0 + 20);
@@ -271,11 +284,9 @@ public final class OceanRenderer {
         }
         // do mais perto para o mais longe
         visible.sort((a, b) -> Double.compare(dist2(a, camX, camZ), dist2(b, camX, camZ)));
-        for (OceanChunks.Column c : visible) {
-            if (c.shoreDirty || c.shore == null) {
-                chunks.rebuildShore(c, waves);
-            }
-        }
+        updateShores(waves);
+        // um chunk que acabou de chegar aparece quando a primeira costa dele fica pronta (um ou dois quadros)
+        visible.removeIf(c -> c.shore == null);
         // a luz muda devagar: alguns chunks por vez, no máximo 20 vezes por segundo (o mundo não muda mais rápido que
         // isso; por quadro, o custo crescia com o FPS)
         if (!visible.isEmpty() && t0 - lastLight >= LIGHT_INTERVAL_NANOS) {
@@ -293,6 +304,34 @@ public final class OceanRenderer {
         job.ready(world, view, texture.tint(), radius, ccx, ccz);
         job.prepareNanos = System.nanoTime() - t0;
         return true;
+    }
+
+    /**
+     * Os chunks desatualizados do alcance todo, à vista ou não: ao virar a câmera eles têm de concordar com os outros.
+     */
+    private void updateShores(WaveSet waves) {
+        shores.collect();
+        if (shores.busy()) {
+            return;
+        }
+        // o lote que acabou de entrar pode ter dado a primeira costa a alguns destes
+        stale.removeIf(c -> !c.shoreDirty && c.shore != null);
+        if (stale.isEmpty()) {
+            return;
+        }
+        if (!asyncShore || stale.size() <= FEW_SHORES) {
+            for (OceanChunks.Column c : stale) {
+                c.shore = chunks.shoreInput(c, waves)
+                    .build();
+            }
+            return;
+        }
+        inputs.clear();
+        for (OceanChunks.Column c : stale) {
+            inputs.add(chunks.shoreInput(c, waves));
+        }
+        shores.start(stale, inputs);
+        inputs.clear();
     }
 
     /**

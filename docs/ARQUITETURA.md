@@ -68,7 +68,7 @@ reaproveitados); uma instância por thread de tudo que guarda estado de trabalho
   chunks.
 * `OceanChunks`: por chunk, lido do mundo uma vez: colunas de mar, profundidade, cor da água do bioma
   (`Blocks.water.colorMultiplier`, que passa pelos eventos do Forge: o Neo States muda a cor por ali), luz, e a
-  atenuação da costa (precisa dos vizinhos). Fica sabendo das mudanças como `IWorldAccess` do mundo do cliente.
+  atenuação da costa (precisa dos vizinhos; a conta sai pela `ShoreThread`). Fica sabendo das mudanças como `IWorldAccess` do mundo do cliente.
 * `OceanRenderer`, no fim de `RenderGlobal.sortAndRender` passe 1 (`RenderGlobalOceanPassMixin`): chunks no alcance
   e no frustum, do mais perto para o mais longe; tabelas de fasores do quadro; malha de cada chunk no espaçamento que
   a distância pede, costurada às vizinhas mais grossas (junções em T); a cor de cada vértice da grade pelo
@@ -164,6 +164,15 @@ O que mudou:
    com `-Doceanwaves.terrainCulling=false`.
 4. **Costa refeita só quando muda** (`OceanChunks`): reler um chunk em rodízio só invalida as costas vizinhas se alguma
    coluna mudou, e a cópia é por linhas inteiras.
+
+5. **Costa noutra thread** (`ShoreThread`, `ShoreInput`): um chunk que chega refaz a costa de 25, e num voo eram muitas
+   contas no mesmo quadro. As entradas são copiadas na thread do jogo e as contas saem em até 3 threads. Um lote por
+   vez, com todos os chunks desatualizados do alcance (à vista ou não), e ele entra inteiro, para dois vizinhos nunca
+   discordarem na borda; até lá vale a costa anterior, e um chunk que acabou de chegar aparece um ou dois quadros
+   depois. Até dois chunks (um bloco posto na água pelo jogador, longe de outra mudança) a conta continua na hora.
+   Quando o mar muda, por alguns quadros a costa é a do mar anterior. Desliga com `-Doceanwaves.asyncShore=false`.
+6. **Atalho do mar aberto** (`ShoreField.build`): sem terra e sem fundo raso até onde a conta alcança, o resultado é o
+   mesmo em todo canto, bit a bit (`openSeaIsTheSameAsTheWholeCalculation`). Vale também para o servidor e os navios.
 
 Ainda dá para cortar: LOD temporal dos chunks longe (20 Hz com interpolação), VBO por chunk, e a camada em GPU quando
 não há shaderpack. **[a verificar]** numa placa de vídeo, no Windows e com shaderpack.
