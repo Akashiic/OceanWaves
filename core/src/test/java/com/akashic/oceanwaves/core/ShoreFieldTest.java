@@ -197,4 +197,40 @@ class ShoreFieldTest {
         }
         return ShoreField.build(cx - margin, cz - margin, w, w, o, d, width, 0.78, waves.significantHeight, l, m);
     }
+
+    /** O atalho do mar aberto e fundo dá bit a bit o que a conta inteira dá, e só vale onde nada muda. */
+    @Test
+    void openSeaIsTheSameAsTheWholeCalculation() {
+        SplitMix64 r = new SplitMix64(71);
+        int same = 0;
+        for (int round = 0; round < 400; round++) {
+            int w = 1 + (int) (r.nextDouble() * 40), h = 1 + (int) (r.nextDouble() * 40);
+            boolean[] open = new boolean[w * h];
+            float[] depth = new float[w * h];
+            Arrays.fill(open, true);
+            double hs = 0.2 + 6 * r.nextDouble();
+            double least = hs / 0.78 * (0.9 + 0.2 * r.nextDouble());
+            for (int i = 0; i < depth.length; i++) {
+                depth[i] = (float) (least + (r.nextDouble() < 0.3 ? 0 : 20 * r.nextDouble()));
+            }
+            if (r.nextDouble() < 0.1) {
+                open[(int) (r.nextDouble() * open.length)] = false;
+            }
+            double l = r.nextDouble(), m = r.nextDouble() < 0.2 ? 0 : 3 * r.nextDouble();
+            ShoreField quick = ShoreField.build(-5, 9, w, h, open, depth, 10, 0.78, hs, l, m);
+            ShoreField whole = ShoreField.buildAll(-5, 9, w, h, open, depth, 10, 0.78, hs, l, m);
+            float first = whole.cornerAt(-5, 9);
+            boolean flat = true;
+            for (int z = 9; z <= 9 + h; z++) {
+                for (int x = -5; x <= -5 + w; x++) {
+                    assertEquals(
+                        Float.floatToRawIntBits(whole.cornerAt(x, z)),
+                        Float.floatToRawIntBits(quick.cornerAt(x, z)));
+                    flat &= whole.cornerAt(x, z) == first && first > 0;
+                }
+            }
+            same += flat ? 1 : 0;
+        }
+        assertTrue(same > 100, "mares abertos comparados: " + same);
+    }
 }
