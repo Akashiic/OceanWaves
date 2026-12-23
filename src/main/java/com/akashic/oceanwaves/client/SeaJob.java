@@ -184,9 +184,15 @@ final class SeaJob {
         return n + more;
     }
 
+    /** O vetor do Tessellator enquanto ele desenha com o nosso. */
+    private int[] lent;
+
     /**
      * Passa os vértices ao Tessellator (já em {@code startDrawingQuads}). O primeiro vai pelas chamadas de sempre, que
-     * dizem quais atributos há; os demais, de uma vez, para o mesmo vetor em que elas escreveriam.
+     * dizem quais atributos há; depois o Tessellator lê direto do vetor da malha, que já está no formato dele. Copiar
+     * custava um vetor novo por quadro: o Tessellator (o do Angelica também) encolhe o dele no desenho pequeno
+     * seguinte.
+     * Quem chama devolve o vetor com {@link #release} depois do desenho.
      */
     void fill(Tessellator tess) {
         if (vertices == 0) {
@@ -206,21 +212,21 @@ final class SeaJob {
             Float.intBitsToFloat(p[3]),
             Float.intBitsToFloat(p[4]));
         TessellatorAccessor a = (TessellatorAccessor) tess;
-        int at = a.oceanwaves$rawBufferIndex(), more = (vertices - 1) * STRIDE;
-        int[] raw = a.oceanwaves$rawBuffer();
-        // a folga de 32 é a que o addVertex mantém
-        if (at + more + 32 > raw.length) {
-            int size = Math.max(raw.length, 0x10000);
-            while (at + more + 32 > size) {
-                size *= 2;
-            }
-            raw = Arrays.copyOf(raw, size);
-            a.oceanwaves$rawBuffer(raw);
-            a.oceanwaves$rawBufferSize(size);
-        }
-        System.arraycopy(p, STRIDE, raw, at, more);
-        a.oceanwaves$rawBufferIndex(at + more);
-        a.oceanwaves$vertexCount(a.oceanwaves$vertexCount() + vertices - 1);
+        lent = a.oceanwaves$rawBuffer();
+        a.oceanwaves$rawBuffer(p);
+        a.oceanwaves$rawBufferSize(p.length);
+        a.oceanwaves$rawBufferIndex(vertices * STRIDE);
+        a.oceanwaves$vertexCount(vertices);
         a.oceanwaves$addedVertices(a.oceanwaves$addedVertices() + vertices - 1);
+    }
+
+    /** Devolve ao Tessellator o vetor dele. */
+    void release(Tessellator tess) {
+        if (lent != null) {
+            TessellatorAccessor a = (TessellatorAccessor) tess;
+            a.oceanwaves$rawBuffer(lent);
+            a.oceanwaves$rawBufferSize(lent.length);
+            lent = null;
+        }
     }
 }
